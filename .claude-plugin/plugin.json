@@ -1,0 +1,9 @@
+{
+  "name": "research-team",
+  "version": "0.1.0",
+  "description": "Autonomous research team that finds, implements, verifies, and documents improvements in one cycle per run",
+  "author": {
+    "name": "aivo"
+  },
+  "keywords": ["research", "self-improvement", "agents", "ablation", "literature"]
+}
