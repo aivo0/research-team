@@ -11,11 +11,18 @@
 #   --focus "area"   Focus area for the FIRST cycle only; subsequent cycles
 #                    auto-detect from the previous cycle's review
 #
+# Environment:
+#   CYCLE_TIMEOUT    Seconds before killing a stuck cycle (default: 2700 = 45 min)
+#
 set -euo pipefail
+
+# Prevent VS Code / terminal job control from suspending the process
+trap '' TSTP TTIN TTOU
 
 MAX_CYCLES=0   # 0 = unlimited
 FOCUS=""
 STATE_FILE=".research/state.json"
+CYCLE_TIMEOUT=${CYCLE_TIMEOUT:-2700}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,7 +32,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Reset stale state from a previous crash (e.g. phase stuck on a non-idle value)
+reset_stale_state() {
+  if [[ -f "$STATE_FILE" ]]; then
+    python3 -c "
+import json
+s = json.load(open('$STATE_FILE'))
+phase = s.get('current_phase', 'idle')
+if phase not in ('idle', 'failed'):
+    s['current_phase'] = 'idle'
+    s['error'] = None
+    json.dump(s, open('$STATE_FILE', 'w'), indent=2)
+    print('  reset state phase from ' + phase + ' to idle')
+" 2>/dev/null || true
+  fi
+}
+
+echo "=== Checking for stale state from previous runs... ==="
+reset_stale_state
+
 iterations=0
+consecutive_failures=0
 while true; do
   iterations=$((iterations + 1))
 
@@ -42,7 +69,7 @@ while true; do
   fi
 
   echo ""
-  echo "=== Starting research cycle $NEXT_CYCLE (iteration $iterations, $(date -Iseconds)) ==="
+  echo "=== Starting research cycle $NEXT_CYCLE (iteration $iterations, $(date -Iseconds)) [timeout: ${CYCLE_TIMEOUT}s] ==="
 
   # Build the prompt — pass focus only on the first cycle
   PROMPT="/research-team:run"
@@ -50,12 +77,39 @@ while true; do
     PROMPT="/research-team:run $FOCUS"
   fi
 
-  # Run a fresh Claude session. -p sends the prompt and exits.
-  # --dangerously-skip-permissions is required for non-interactive tool use.
-  if claude -p --dangerously-skip-permissions "$PROMPT"; then
+  # Run a fresh Claude session with timeout
+  EXIT_CODE=0
+  timeout --foreground "$CYCLE_TIMEOUT" claude -p --dangerously-skip-permissions "$PROMPT" || EXIT_CODE=$?
+
+  if [[ $EXIT_CODE -eq 0 ]]; then
     echo "=== Claude session exited successfully ($(date -Iseconds)) ==="
+  elif [[ $EXIT_CODE -eq 124 ]]; then
+    echo "=== TIMEOUT: Research cycle exceeded ${CYCLE_TIMEOUT}s ($(date -Iseconds)) ==="
   else
-    echo "=== Claude session exited with error (code $?) ($(date -Iseconds)) ==="
+    echo "=== Claude session failed (exit code $EXIT_CODE) ($(date -Iseconds)) ==="
+  fi
+
+  # On ANY non-zero exit: reset state so the loop can continue
+  if [[ $EXIT_CODE -ne 0 ]]; then
+    consecutive_failures=$((consecutive_failures + 1))
+    echo "=== Resetting stale state after failure... ==="
+    reset_stale_state
+    echo "=== consecutive failures: $consecutive_failures ==="
+
+    # Back off on consecutive failures (likely systemic: rate limits, API outage)
+    if [[ $consecutive_failures -ge 5 ]]; then
+      echo "=== 5 consecutive failures. Stopping — likely systemic issue (rate limits / API outage). ==="
+      exit 1
+    fi
+    if [[ $consecutive_failures -ge 2 ]]; then
+      BACKOFF=$((consecutive_failures * 60))
+      echo "=== Backing off ${BACKOFF}s before next attempt... ==="
+      sleep "$BACKOFF"
+    fi
+
+    continue
+  else
+    consecutive_failures=0
   fi
 
   # Check state.json for failures before continuing
